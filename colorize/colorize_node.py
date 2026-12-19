@@ -43,7 +43,7 @@ PROTOTXT = MODEL_DIR / "colorization_deploy_v2.prototxt"
 CAFFEMODEL = MODEL_DIR / "colorization_release_v2.caffemodel"
 PTS_IN_HULL = MODEL_DIR / "pts_in_hull.npy"
 EVERY = max(1, int(os.environ.get("COLORIZE_EVERY", "3")))
-SATURATION = float(os.environ.get("COLORIZE_SATURATION", "1.35"))
+SATURATION = float(os.environ.get("COLORIZE_SATURATION", "1.0"))
 INPUT_EDGE = 224
 
 IMAGE_QOS = QoSProfile(
@@ -152,6 +152,8 @@ class ColorizeNode(Node):
         if not self.enabled:
             with self.lock:
                 self.cached_ab = None
+                self.net = None; self.model_ready = False; self.source = 'off-unloaded'
+            import gc; gc.collect()  # release RAM when disabled
 
     # -- inference -----------------------------------------------------
     def predict_ab(self, l_channel):
@@ -209,6 +211,8 @@ class ColorizeNode(Node):
                 ab_small = self.cached_ab
 
         ab = cv2.resize(ab_small, (w, h)) * SATURATION
+        ab = ab - ab.mean(axis=(0,1), keepdims=True) * 0.7  # remove global colour cast (pure-blue fix)
+        ab = np.clip(ab, -60.0, 60.0)
         out_lab = np.dstack((luma, ab)).astype(np.float32)
         out = cv2.cvtColor(out_lab, cv2.COLOR_Lab2BGR)
         out = np.clip(out * 255.0, 0, 255).astype(np.uint8)

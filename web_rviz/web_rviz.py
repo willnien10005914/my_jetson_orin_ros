@@ -1643,7 +1643,7 @@ document.getElementById("lowlight").addEventListener("change", async (e)=>{
  const r=await fetch("/api/lowlight",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
  const d=await r.json();document.getElementById("lowlight-note").textContent=d.enabled?"低光增強開（顏色為推測）":"低光增強關";});
 
-async function agentRefresh(){const r=await fetch("/api/agent");const d=await r.json();window._agentPin=!!d.approve_pin_required;
+async function agentRefresh(){const r=await fetch("/api/agent");const d=await r.json();window._agentPin=!!d.approve_pin_required; if(!d.approve_pin_required) console.warn("PIN 未設定: JETSON_AGENT_APPROVE_PIN，公開連結任何人可核準");
  document.getElementById("agent-msgs").innerHTML=(d.messages||[]).map(m=>
   `<div class="card"><b>#${m.id} ${escapeHtml(m.author)}</b> <span>${escapeHtml(m.status)}${m.task_id?" · "+escapeHtml(m.task_id):""}</span><div>${escapeHtml(m.text)}</div>`+
   (m.status==="pending"?`<button onclick="agentAct('approve',${m.id})">核準（產生 task ID）</button> <button onclick="agentAct('reject',${m.id})">拒絕</button>`:"")+

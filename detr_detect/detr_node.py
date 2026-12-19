@@ -110,7 +110,7 @@ class DetrNode(Node):
         if self.last_camera is not None:
             dt = now - self.last_camera
             if dt > 0:
-                instant = 1.0 / dt
+                instant = min(1.0 / dt, 30.0)  # clamp burst dt, honest camera_hz
                 self.camera_hz = instant if self.camera_hz is None else (0.8 * self.camera_hz + 0.2 * instant)
                 if self.enabled:
                     self.on["camera_hz"] = round(self.camera_hz, 2)
