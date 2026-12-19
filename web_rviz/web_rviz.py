@@ -24,13 +24,14 @@ from std_msgs.msg import Bool, String
 
 HOST = "0.0.0.0"
 PORT = 8090
-STREAM_INTERVAL = 0.12
+STREAM_INTERVAL = 0.04
+STREAM_WIDTH, STREAM_HEIGHT, JPEG_QUALITY = 960, 720, 70
 MAX_LIST_ITEMS = 16
 
 IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
+    reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
-    depth=5,
+    depth=1,
     durability=DurabilityPolicy.VOLATILE,
 )
 ENABLE_QOS = QoSProfile(
@@ -193,9 +194,10 @@ class WebRviz(Node):
         elif isinstance(msg, Image):
             try:
                 frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-                ok, encoded = cv2.imencode(
-                    ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60]
-                )
+                if frame.shape[1] > STREAM_WIDTH:
+                    frame = cv2.resize(frame, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=cv2.INTER_AREA)
+                payload["quality"] = quality_score(frame)
+                ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
                 if ok:
                     payload["jpeg"] = encoded.tobytes()
             except Exception as exc:
@@ -247,6 +249,18 @@ class WebRviz(Node):
                 self.cache.update(name, {"name": name, "error": str(exc), "kind": "message"})
 
 
+def quality_score(frame):
+    # Lightweight VLM-style judge: blur/exposure/noise/contrast on a thumbnail.
+    # Runs on 320px gray so it does not drag FPS; a real VLM can be polled
+    # low-frequency via JETSON_VLM_CMD later (model choice needs approval).
+    small = cv2.resize(frame, (320, 240))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    luma = float(gray.mean()); contrast = float(gray.std())
+    score = max(0, min(100, blur / 4 + contrast - abs(luma - 128) / 3))
+    verdict = "清楚" if score >= 60 else "尚可" if score >= 35 else "模糊/曝光不佳"
+    return {"score": round(score, 1), "blur_var": round(blur, 1), "luma": round(luma, 1), "contrast": round(contrast, 1), "verdict": verdict}
+
 CACHE = TopicCache()
 NODE = None
 
@@ -277,6 +291,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/humanlike":
             self._json(200, humanlike_state())
             return
+        if parsed.path == "/api/ab":
+            self._json(200, ab_state())
+            return
         if parsed.path == "/api/topic":
             name = parse_qs(parsed.query).get("name", [""])[0]
             if not name:
@@ -306,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/detr", "/api/system", "/api/camera", "/api/humanlike"):
+        if parsed.path not in ("/api/detr", "/api/system", "/api/camera", "/api/humanlike", "/api/ab"):
             self._json(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -333,6 +350,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/humanlike":
             self._json(200, set_humanlike(bool(body.get("enabled"))))
+            return
+        if parsed.path == "/api/ab":
+            self._json(200, run_ab(str(body.get("action", ""))))
             return
         command = {}
         for key in ("brightness", "exposure", "gain"):
@@ -514,6 +534,22 @@ def set_humanlike(enabled):
             HUMANLIKE_ERROR = str(exc)
         return humanlike_state()
 
+
+AB_SCRIPT = Path(__file__).resolve().parent.parent / "ab.sh"
+def ab_state():
+    try:
+        out = subprocess.run(["bash", str(AB_SCRIPT), "status"], capture_output=True, text=True, timeout=20)
+        return {"ok": out.returncode == 0, "output": (out.stdout + out.stderr)[-2000:]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+def run_ab(action):
+    if action not in ("backup-a", "sync-b", "restore-a", "restart-ros", "new-pinggy"):
+        return {"ok": False, "error": "unknown action"}
+    try:
+        out = subprocess.run(["bash", str(AB_SCRIPT), action], capture_output=True, text=True, timeout=180)
+        return {"ok": out.returncode == 0, "action": action, "output": (out.stdout + out.stderr)[-3000:]}
+    except Exception as exc:
+        return {"ok": False, "action": action, "error": str(exc)}
 
 def camera_state():
     item = CACHE.get("/camera/tune") or {}
@@ -775,6 +811,14 @@ PAGE = r"""<!DOCTYPE html>
           <label><input id="cam-edge" type="checkbox" checked> 邊緣加強</label>
         </div>
         <div id="cam-note">OpenCV 依亮度判斷環境</div>
+      </div>
+      <div class="human">
+        <button onclick="ab('backup-a')" type="button">備份 A 版</button>
+        <button onclick="ab('sync-b')" type="button">Sync B 版</button>
+        <button onclick="ab('restore-a')" type="button">還原 A 版</button>
+        <button onclick="ab('restart-ros')" type="button">重啟 ROS</button>
+        <button onclick="ab('new-pinggy')" type="button">新 Pinggy</button>
+        <span id="ab-note"></span>
       </div>
       <div class="human">
         <button id="human-on" type="button">開啟 humanlike</button>
@@ -1111,6 +1155,9 @@ async function refreshHumanlike() {
 }
 setInterval(() => refreshHumanlike().catch(() => {}), 3000);
 refreshHumanlike().catch(() => {});
+async function ab(action){document.getElementById("ab-note").textContent=action+" 執行中…";
+ const r=await fetch("/api/ab",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
+ const s=await r.json();document.getElementById("ab-note").textContent=(s.output||s.error||"").slice(-300);}
 </script>
 </body>
 </html>

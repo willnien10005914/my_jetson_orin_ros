@@ -17,12 +17,12 @@ from std_msgs.msg import Bool, String
 from transformers import DetrForObjectDetection, DetrImageProcessor
 
 MODEL_NAME = "facebook/detr-resnet-50"
-INPUT_EDGE = 640
+INPUT_EDGE = 512  # B版試測, DETR預設關(self.enabled=False)
 SCORE_THRESHOLD = 0.35
 MAX_DETECTIONS = 20
 
 IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
+    reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
     durability=DurabilityPolicy.VOLATILE,
