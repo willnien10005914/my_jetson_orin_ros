@@ -78,6 +78,7 @@ class ColorizeNode(Node):
         self.inference_ms = None
         self.camera_hz = None
         self.last_camera = None
+        self.camera_times = []
         self.cached_ab = None  # predicted chroma at model resolution
         self.width = 0
         self.height = 0
@@ -86,11 +87,14 @@ class ColorizeNode(Node):
         self.saturation_before = None
         self.saturation_after = None
 
+        self.latest = None
+        self.header = None
         self.create_subscription(Image, "/image_raw", self.on_image, IMAGE_QOS)
         self.create_subscription(Bool, "/colorize/enable", self.on_enable, ENABLE_QOS)
         self.image_pub = self.create_publisher(Image, "/camera/colorized", IMAGE_QOS)
         self.stats_pub = self.create_publisher(String, "/colorize/stats", 10)
         self.create_timer(0.5, self.publish_stats)
+        threading.Thread(target=self.run_loop, daemon=True).start()
         self.get_logger().info("colorize node ready (default OFF, lazy model load)")
 
     # -- model ---------------------------------------------------------
@@ -107,11 +111,16 @@ class ColorizeNode(Node):
             net.getLayer(net.getLayerId("class8_ab")).blobs = [pts.astype(np.float32)]
             net.getLayer(net.getLayerId("conv8_313_rh")).blobs = [
                 np.full([1, 313], 2.606, dtype=np.float32)]
-            try:
-                net.setPreferableBackend(cv2.dnn.DNN_BACKEND_CUDA)
-                net.setPreferableTarget(cv2.dnn.DNN_TARGET_CUDA_FP16)
-                backend = "cuda-fp16"
-            except Exception:
+            cuda_ok = hasattr(cv2, "cuda") and cv2.cuda.getCudaEnabledDeviceCount() > 0
+            backend = "cpu"
+            if cuda_ok:
+                try:
+                    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_CUDA)
+                    net.setPreferableTarget(cv2.dnn.DNN_TARGET_CUDA_FP16)
+                    backend = "cuda-fp16"
+                except Exception:
+                    cuda_ok = False
+            if not cuda_ok:
                 net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
                 net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
                 backend = "cpu"
@@ -211,30 +220,54 @@ class ColorizeNode(Node):
 
     def on_image(self, msg):
         now = time.time()
-        if self.last_camera is not None:
-            dt = now - self.last_camera
-            if dt > 0:
-                instant = 1.0 / dt
-                self.camera_hz = instant if self.camera_hz is None else (
-                    0.8 * self.camera_hz + 0.2 * instant)
+        self.camera_times.append(now)
+        self.camera_times = [stamp for stamp in self.camera_times if now - stamp <= 2.0]
+        if len(self.camera_times) >= 2:
+            span = self.camera_times[-1] - self.camera_times[0]
+            if span > 0:
+                self.camera_hz = (len(self.camera_times) - 1) / span
         self.last_camera = now
         if not self.enabled:
             return
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-            self.height, self.width = frame.shape[:2]
-            self.seq += 1
-            out = self.colorize(frame)
-            out_msg = self.bridge.cv2_to_imgmsg(out, encoding="bgr8")
-            out_msg.header = msg.header
-            out_msg.header.frame_id = "camera_colorized"
-            self.image_pub.publish(out_msg)
-            self.published += 1
-            if self.error and self.model_ready:
-                self.error = ""
         except Exception as exc:
             self.error = str(exc)
             self.get_logger().error(f"colorize failed: {exc}")
+            return
+        with self.lock:
+            self.latest = frame
+            self.header = msg.header
+            self.seq += 1
+            self.height, self.width = frame.shape[:2]
+
+    def run_loop(self):
+        last_seq = -1
+        while rclpy.ok():
+            if not self.enabled:
+                time.sleep(0.05)
+                continue
+            with self.lock:
+                seq = self.seq
+                frame = None if self.latest is None else self.latest.copy()
+                header = self.header
+            if frame is None or seq == last_seq:
+                time.sleep(0.01)
+                continue
+            last_seq = seq
+            try:
+                out = self.colorize(frame)
+                out_msg = self.bridge.cv2_to_imgmsg(out, encoding="bgr8")
+                if header is not None:
+                    out_msg.header = header
+                out_msg.header.frame_id = "camera_colorized"
+                self.image_pub.publish(out_msg)
+                self.published += 1
+                if self.error and self.model_ready:
+                    self.error = ""
+            except Exception as exc:
+                self.error = str(exc)
+                self.get_logger().error(f"colorize failed: {exc}")
 
     def publish_stats(self):
         with self.lock:
