@@ -5,3 +5,5 @@ log/
 *.pyc
 .colcon/
 .venv/
+agent_chat/
+*.sqlite

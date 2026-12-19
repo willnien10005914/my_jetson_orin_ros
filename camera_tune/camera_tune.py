@@ -18,9 +18,10 @@ DEVICE = "/dev/video0"
 TARGET_LUMA = 116.0
 BRIGHTNESS_CAP = 232
 IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
+    # RELIABLE depth5: publisher is RELIABLE; BEST_EFFORT depth1 dropped to ~2.2Hz on Jetson
+    reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
-    depth=1,
+    depth=5,
     durability=DurabilityPolicy.VOLATILE,
 )
 

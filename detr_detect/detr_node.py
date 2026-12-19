@@ -22,9 +22,10 @@ SCORE_THRESHOLD = 0.35
 MAX_DETECTIONS = 20
 
 IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
+    # RELIABLE depth5: publisher is RELIABLE; BEST_EFFORT depth1 dropped to ~2.2Hz on Jetson
+    reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
-    depth=1,
+    depth=5,
     durability=DurabilityPolicy.VOLATILE,
 )
 ENABLE_QOS = QoSProfile(

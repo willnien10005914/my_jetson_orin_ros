@@ -5,7 +5,10 @@ import json
 import os
 import queue
 import re
+import sqlite3
 import subprocess
+import uuid
+import numpy as np
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,9 +32,10 @@ STREAM_WIDTH, STREAM_HEIGHT, JPEG_QUALITY = 960, 720, 70
 MAX_LIST_ITEMS = 16
 
 IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
+    # RELIABLE depth5: publisher is RELIABLE; BEST_EFFORT depth1 dropped to ~2.2Hz on Jetson
+    reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
-    depth=1,
+    depth=5,
     durability=DurabilityPolicy.VOLATILE,
 )
 ENABLE_QOS = QoSProfile(
@@ -180,7 +184,7 @@ class WebRviz(Node):
             "count": count,
             "hz": None if hz is None else round(hz, 2),
         }
-        if isinstance(msg, String) and name in ("/detr/stats", "/system/stats", "/camera/tune"):
+        if isinstance(msg, String) and (name in ("/detr/stats", "/system/stats", "/camera/tune") or name.startswith("/yolo/")):
             try:
                 payload["detail"] = json.loads(msg.data)
             except json.JSONDecodeError as exc:
@@ -196,7 +200,13 @@ class WebRviz(Node):
                 frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
                 if frame.shape[1] > STREAM_WIDTH:
                     frame = cv2.resize(frame, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=cv2.INTER_AREA)
+                if VLM["enabled"]:
+                    vlm_judge(frame)  # low-freq, cached params
+                if LOWLIGHT["enabled"] or VLM["enabled"]:
+                    frame = lowlight_enhance(frame, count)
+                payload["vlm"] = vlm_state()
                 payload["quality"] = quality_score(frame)
+                payload["lowlight"] = lowlight_state()
                 ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
                 if ok:
                     payload["jpeg"] = encoded.tobytes()
@@ -249,6 +259,42 @@ class WebRviz(Node):
                 self.cache.update(name, {"name": name, "error": str(exc), "kind": "message"})
 
 
+# B2 low-light enhancement: display-stream only (never feeds YOLO/DETR),
+# default OFF so B FPS baseline stays clean. Full CLAHE every 3rd frame,
+# cheap cached gamma LUT on skipped frames; toggle via /api/lowlight.
+LOWLIGHT = {"enabled": False, "gamma": 1.0, "lut": None, "frames": 0, "full": 0, "ms": 0.0}
+_CLAHE = None
+def lowlight_enhance(frame, seq):
+    global _CLAHE
+    t0 = time.time(); LOWLIGHT["frames"] += 1
+    if seq % 3 == 0 or LOWLIGHT["lut"] is None:
+        small = cv2.cvtColor(cv2.resize(frame, (320, 240)), cv2.COLOR_BGR2GRAY)
+        luma = max(8.0, float(small.mean()))
+        gamma = max(0.45, min(1.0, (luma / (VLM["params"]["gamma_target"] if VLM["enabled"] else 110.0)) ** 0.65))  # darker -> stronger lift
+        LOWLIGHT["gamma"] = round(gamma, 3)
+        LOWLIGHT["lut"] = np.array([min(255, int(255 * (i / 255.0) ** gamma)) for i in range(256)], dtype=np.uint8)
+        out = cv2.LUT(frame, LOWLIGHT["lut"])
+        if _CLAHE is None:
+            _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = _CLAHE.apply(lab[:, :, 0])
+        out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV)
+        hsv[:, :, 1] = cv2.convertScaleAbs(hsv[:, :, 1], alpha=VLM["params"]["saturation"] if VLM["enabled"] else 1.35)
+        out = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        if VLM["enabled"] and VLM["params"]["warmth"]:
+            w = VLM["params"]["warmth"]
+            out[:, :, 2] = cv2.convertScaleAbs(out[:, :, 2], alpha=1 + w)
+            out[:, :, 0] = cv2.convertScaleAbs(out[:, :, 0], alpha=1 - w)
+        LOWLIGHT["full"] += 1
+    else:
+        out = cv2.LUT(frame, LOWLIGHT["lut"])  # skipped frame: LUT only
+    LOWLIGHT["ms"] = round((time.time() - t0) * 1000, 2)
+    return out
+
+def lowlight_state():
+    return {k: v for k, v in LOWLIGHT.items() if k != "lut"}
+
 def quality_score(frame):
     # Lightweight VLM-style judge: blur/exposure/noise/contrast on a thumbnail.
     # Runs on 320px gray so it does not drag FPS; a real VLM can be polled
@@ -260,6 +306,112 @@ def quality_score(frame):
     score = max(0, min(100, blur / 4 + contrast - abs(luma - 128) / 3))
     verdict = "清楚" if score >= 60 else "尚可" if score >= 35 else "模糊/曝光不佳"
     return {"score": round(score, 1), "blur_var": round(blur, 1), "luma": round(luma, 1), "contrast": round(contrast, 1), "verdict": verdict}
+
+# VLM judge + colorize: low-frequency (every 5s, 320px thumb) scene/brightness/
+# color suggestion driving B2 colorize params. Display-stream only, never feeds
+# YOLO/DETR, default OFF, AB-restorable. Lightweight judge now; a real VLM can
+# be plugged via JETSON_VLM_CMD (reads JPEG path, prints JSON) -- model download
+# needs Will approval. Suggested: Qwen2-VL-2B / SmolVLM-256M INT4 on Orin.
+import os, subprocess, tempfile
+VLM = {"enabled": False, "last": 0.0, "judgments": 0, "scene": "-", "verdict": "-",
+       "params": {"gamma_target": 110.0, "saturation": 1.35, "warmth": 0.0}, "ms": 0.0, "source": "lightweight"}
+def vlm_judge(frame):
+    now = time.time()
+    if now - VLM["last"] < 5.0:
+        return
+    VLM["last"] = now; t0 = now
+    q = quality_score(frame)
+    small = cv2.resize(frame, (320, 240))
+    b, g, r = [float(small[:, :, i].mean()) for i in range(3)]
+    luma = q["luma"]
+    scene = "低光室內" if luma < 60 else "室內" if luma < 160 else "明亮/室外"
+    # color suggestion: lift dark, boost saturation when washed out, warm if blue-cast
+    VLM["params"] = {"gamma_target": 115.0 if luma < 60 else 105.0,
+                     "saturation": round(1.6 if abs(r-b) < 8 else 1.35, 2),
+                     "warmth": round(max(-0.15, min(0.15, (b - r) / 200.0)), 3)}
+    VLM["scene"] = scene; VLM["verdict"] = q["verdict"]; VLM["quality"] = q
+    cmd = os.environ.get("JETSON_VLM_CMD")
+    if cmd:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+                cv2.imwrite(f.name, small); path = f.name
+            out = subprocess.run(cmd.split() + [path], capture_output=True, text=True, timeout=20)
+            d = json.loads(out.stdout.strip().splitlines()[-1])
+            VLM["scene"] = str(d.get("scene", scene)); VLM["verdict"] = str(d.get("verdict", q["verdict"]))
+            for k in VLM["params"]:
+                if k in d: VLM["params"][k] = float(d[k])
+            VLM["source"] = "external-vlm"
+        except Exception as exc:
+            VLM["source"] = f"lightweight (vlm cmd failed: {exc})"
+    VLM["judgments"] += 1; VLM["ms"] = round((time.time()-t0)*1000, 1)
+def vlm_state():
+    return {k: v for k, v in VLM.items() if k != "last"}
+
+
+# Agent chat (Muse <-> Cursor, Will approves): messages in Jetson folder
+# <repo>/agent_chat/agent_chat.sqlite + messages.jsonl mirror. A Muse message
+# is only a proposal until Will approves it in web UI; approval assigns a
+# task_id (TASK-YYYYMMDD-XXXXXX). Cursor must only execute approved task_ids,
+# claim/done with that id, and may reply as author=cursor. Will then asks Muse
+# in Muse UI to act on that task_id. No approval = no execution.
+AGENT_DIR = Path(os.environ.get("JETSON_AGENT_DIR", Path(__file__).resolve().parent.parent / "agent_chat"))
+def _agent_db():
+    AGENT_DIR.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(AGENT_DIR / "agent_chat.sqlite"); db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS messages(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, author TEXT, text TEXT,
+      status TEXT DEFAULT 'pending', task_id TEXT, reply_to INTEGER)""")
+    return db
+def agent_list(limit=100):
+    db=_agent_db(); rows=db.execute("SELECT * FROM messages ORDER BY id DESC LIMIT ?",(limit,)).fetchall(); db.close()
+    # approve_pin_required only says a PIN is configured (JETSON_AGENT_APPROVE_PIN
+    # on the Jetson service); the PIN itself is never returned. Set it before
+    # exposing the page through a public Pinggy link, else anyone with the
+    # link could press approve.
+    return {"ok":True,"dir":str(AGENT_DIR),"approve_pin_required":bool(os.environ.get("JETSON_AGENT_APPROVE_PIN")),"messages":[dict(r) for r in reversed(rows)]}
+def agent_post(body):
+    action=str(body.get("action","post")); db=_agent_db()
+    try:
+        if action=="post":
+            author=str(body.get("author","muse")).lower()
+            if author not in ("muse","cursor","will"): return {"ok":False,"error":"author must be muse/cursor/will"}
+            text=str(body.get("text","")).strip()[:4000]
+            if not text: return {"ok":False,"error":"empty text"}
+            cur=db.execute("INSERT INTO messages(ts,author,text,status,reply_to) VALUES(?,?,?,?,?)",
+                (time.time(),author,text,"pending",body.get("reply_to")))
+            db.commit(); mid=cur.lastrowid
+            with open(AGENT_DIR/"messages.jsonl","a") as f: f.write(json.dumps({"id":mid,"author":author,"text":text,"status":"pending","ts":time.time()},ensure_ascii=False)+"\n")
+            return {"ok":True,"id":mid,"status":"pending","note":"waiting Will approval in web UI"}
+        mid=int(body.get("id",0))
+        row=db.execute("SELECT * FROM messages WHERE id=?",(mid,)).fetchone()
+        if not row: return {"ok":False,"error":"no such message"}
+        if action in ("approve","reject"):  # Will only (web UI button)
+            pin=os.environ.get("JETSON_AGENT_APPROVE_PIN","")
+            if pin and str(body.get("pin",""))!=pin:
+                return {"ok":False,"error":"approve PIN required/wrong"}
+            if action=="approve":
+                if row["status"] in ("approved","claimed","done") and row["task_id"]:
+                    return {"ok":True,"id":mid,"task_id":row["task_id"],"status":row["status"]}
+                if row["status"]!="pending":
+                    return {"ok":False,"error":f"cannot approve status={row['status']}"}
+                task_id="TASK-"+time.strftime("%Y%m%d")+"-"+uuid.uuid4().hex[:6].upper()
+                db.execute("UPDATE messages SET status='approved',task_id=? WHERE id=? AND status='pending'",(task_id,mid)); db.commit()
+                return {"ok":True,"id":mid,"task_id":task_id,"status":"approved"}
+            if row["status"]!="pending":
+                return {"ok":False,"error":f"cannot reject status={row['status']}"}
+            db.execute("UPDATE messages SET status='rejected' WHERE id=? AND status='pending'",(mid,)); db.commit()
+            return {"ok":True,"id":mid,"status":"rejected"}
+        if action in ("claim","done"):
+            if not row["task_id"] or str(body.get("task_id",""))!=row["task_id"]:
+                return {"ok":False,"error":"task_id mismatch: only Will-approved task_id may execute"}
+            want="approved" if action=="claim" else "claimed"
+            if row["status"]!=want:
+                return {"ok":False,"error":f"cannot {action} status={row['status']} (need {want})"}
+            st="claimed" if action=="claim" else "done"
+            db.execute("UPDATE messages SET status=? WHERE id=? AND status=?",(st,mid,want)); db.commit()
+            return {"ok":True,"id":mid,"task_id":row["task_id"],"status":st}
+        return {"ok":False,"error":"unknown action"}
+    finally: db.close()
 
 CACHE = TopicCache()
 NODE = None
@@ -294,6 +446,15 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/ab":
             self._json(200, ab_state())
             return
+        if parsed.path == "/api/lowlight":
+            self._json(200, lowlight_state())
+            return
+        if parsed.path == "/api/vlm":
+            self._json(200, vlm_state())
+            return
+        if parsed.path == "/api/agent":
+            self._json(200, agent_list())
+            return
         if parsed.path == "/api/topic":
             name = parse_qs(parsed.query).get("name", [""])[0]
             if not name:
@@ -323,7 +484,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/detr", "/api/system", "/api/camera", "/api/humanlike", "/api/ab"):
+        if parsed.path not in ("/api/detr", "/api/system", "/api/camera", "/api/humanlike", "/api/ab", "/api/lowlight", "/api/vlm", "/api/agent"):
             self._json(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -354,6 +515,18 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/ab":
             self._json(200, run_ab(str(body.get("action", ""))))
             return
+        if parsed.path == "/api/lowlight":
+            LOWLIGHT["enabled"] = bool(body.get("enabled"))
+            LOWLIGHT["lut"] = None
+            self._json(200, lowlight_state())
+            return
+        if parsed.path == "/api/agent":
+            self._json(200, agent_post(body))
+            return
+        if parsed.path == "/api/vlm":
+            VLM["enabled"] = bool(body.get("enabled")); VLM["last"] = 0.0
+            self._json(200, vlm_state())
+            return
         command = {}
         for key in ("brightness", "exposure", "gain"):
             if key in body and body[key] is not None:
@@ -371,13 +544,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.end_headers()
+        last_count = -1
         try:
             while True:
-                jpeg = wait_jpeg(name, 2.0)
-                if jpeg is None:
-                    time.sleep(0.2)
+                item = CACHE.get(name) or {}
+                jpeg = item.get("jpeg")
+                count = int(item.get("count", 0))
+                # B: never resend the same frame; wait for a new seq instead
+                # of polling out duplicates that waste Wi-Fi/Pinggy bandwidth.
+                if not jpeg or count == last_count:
+                    time.sleep(0.01)
                     continue
-                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
+                last_count = count
+                self.wfile.write(
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpeg)).encode() + b"\r\n\r\n"
+                )
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
@@ -565,6 +747,15 @@ def system_state():
 
 def detr_state():
     item = CACHE.get("/detr/stats") or {}
+    # honest metrics: camera_hz=new frames received, stream_fps=web resend rate
+    cam = CACHE.get("/image_raw") or {}
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    detail = dict(detail)
+    detail.setdefault("metrics", {})
+    detail["metrics"].update({"camera_hz_received": cam.get("hz"), "new_frame_count": cam.get("count"),
+      "stream_interval_s": STREAM_INTERVAL, "stream_max_resend_fps": round(1/STREAM_INTERVAL,1),
+      "note": "stream fps is resend cap, not camera/model fps"})
+    item = dict(item); item["detail"] = detail
     detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
     detail = dict(detail)
     if NODE is not None:
@@ -819,6 +1010,7 @@ PAGE = r"""<!DOCTYPE html>
         <button onclick="ab('restart-ros')" type="button">重啟 ROS</button>
         <button onclick="ab('new-pinggy')" type="button">新 Pinggy</button>
         <span id="ab-note"></span>
+        <label><input id="lowlight" type="checkbox"> B2 低光 AI 增強（預設關，跳幀）</label><span id="lowlight-note"></span> <label><input id="vlm" type="checkbox"> VLM 判斷畫面並上色（預設關，5秒抽幀）</label><span id="vlm-note"></span>
       </div>
       <div class="human">
         <button id="human-on" type="button">開啟 humanlike</button>
@@ -833,6 +1025,17 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 </main>
+<section id="agent-chat" style="border-top:1px solid var(--line);padding:14px 18px;background:#151a21">
+ <h2 style="margin:0 0 6px">Agent 對話（Muse ↔ Cursor，Will 核準才執行）</h2>
+ <div style="color:var(--muted)">Muse 留言只是提案；Will 按「核準」產生 assign task ID，Cursor 只執行核準的 task ID 並留言回覆；Will 再於 Muse UI 依 task ID 請 Muse 修改。對話存 Jetson folder agent_chat/（sqlite + jsonl）。</div>
+ <div id="agent-msgs" style="margin:10px 0;display:grid;gap:8px"></div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap">
+  <select id="agent-author"><option value="muse">Muse</option><option value="cursor">Cursor</option><option value="will">Will</option></select>
+  <input id="agent-text" placeholder="留言給對方 agent…" style="flex:1;min-width:200px;padding:8px">
+  <button id="agent-send" type="button">留言（待核準）</button>
+ </div>
+</section>
+
 <div id="player"><img id="player-img" alt="camera fullscreen"><button class="zoom" id="player-close" type="button" aria-label="縮小"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6"/></svg></button></div>
 <div id="human-pop"><div class="card"><b>humanlike 已開啟</b><p><a id="human-pop-link" href="#" target="_blank" rel="noopener"></a></p><button id="human-pop-close" type="button">關閉</button></div></div>
 <script>
@@ -987,7 +1190,7 @@ async function refreshDetail() {
   const item = await response.json();
   titleEl.textContent = item.name || selected;
   const imageTopic = item.kind === "image" || (item.type || "").endsWith("/Image");
-  const keepCamera = selected === "/detr/enable" || selected === "/detr/stats" || selected.startsWith("/camera/");
+  const keepCamera = selected.startsWith("/detr/") || selected.startsWith("/camera/") || selected.startsWith("/yolo/") || selected.startsWith("/depth"); // stats topics keep camera image visible
   const cameraView = selected === "/image_raw" || selected === "/camera/enhanced" || keepCamera;
   if (cameraView) showImage(cameraTopic());
   else if (imageTopic) showImage(selected);
@@ -1158,6 +1361,26 @@ refreshHumanlike().catch(() => {});
 async function ab(action){document.getElementById("ab-note").textContent=action+" 執行中…";
  const r=await fetch("/api/ab",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
  const s=await r.json();document.getElementById("ab-note").textContent=(s.output||s.error||"").slice(-300);}
+document.getElementById("vlm").addEventListener("change", async (e)=>{
+ const r=await fetch("/api/vlm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
+ const d=await r.json();document.getElementById("vlm-note").textContent=d.enabled?"VLM 上色開（顏色推測）":"VLM 關";});
+document.getElementById("lowlight").addEventListener("change", async (e)=>{
+ const r=await fetch("/api/lowlight",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
+ const d=await r.json();document.getElementById("lowlight-note").textContent=d.enabled?"低光增強開（顏色為推測）":"低光增強關";});
+
+async function agentRefresh(){const r=await fetch("/api/agent");const d=await r.json();window._agentPin=!!d.approve_pin_required;
+ document.getElementById("agent-msgs").innerHTML=(d.messages||[]).map(m=>
+  `<div class="card"><b>#${m.id} ${escapeHtml(m.author)}</b> <span>${escapeHtml(m.status)}${m.task_id?" · "+escapeHtml(m.task_id):""}</span><div>${escapeHtml(m.text)}</div>`+
+  (m.status==="pending"?`<button onclick="agentAct('approve',${m.id})">核準（產生 task ID）</button> <button onclick="agentAct('reject',${m.id})">拒絕</button>`:"")+
+  `</div>`).join("")||"<div class='empty'>尚無留言</div>";}
+async function agentAct(action,id){let pin=sessionStorage.getItem("agentPin")||"";
+ if(window._agentPin&&!pin){pin=prompt("核準 PIN（Jetson 服務 JETSON_AGENT_APPROVE_PIN）")||"";sessionStorage.setItem("agentPin",pin);}
+ const r=await fetch("/api/agent",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action,id,pin})});
+ const d=await r.json();if(!d.ok){sessionStorage.removeItem("agentPin");alert(d.error||"失敗");}agentRefresh();}
+document.getElementById("agent-send").onclick=async()=>{const t=document.getElementById("agent-text");
+ await fetch("/api/agent",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"post",author:document.getElementById("agent-author").value,text:t.value})});
+ t.value="";agentRefresh();};
+setInterval(()=>agentRefresh().catch(()=>{}),3000);agentRefresh().catch(()=>{});
 </script>
 </body>
 </html>

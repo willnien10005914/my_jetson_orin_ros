@@ -14,19 +14,16 @@ case "${1:-status}" in
     git -C "$ROOT" tag -f jetson-A-real-machine 2>/dev/null || true
     say "A backed up to $A_DIR";;
   sync-b)
-    "$0" backup-a
+    bash "$ROOT/ab.sh" backup-a
     git -C "$ROOT" fetch origin muse && git -C "$ROOT" checkout muse && git -C "$ROOT" pull --ff-only
     say "B synced: $(git -C "$ROOT" rev-parse --short HEAD)";;
   restore-a)
     [ -d "$A_DIR" ] || { say "no A backup"; exit 1; }
-    rsync -a --exclude .git "$A_DIR/" "$ROOT/"; say "A restored (restart ROS to apply)";;
+    rsync -a --exclude .git "$A_DIR/" "$ROOT/"; say "A restored - now restart: bash ab.sh restart-ros (web_rviz+camera_tune+detr), then check /api/ab";;
   restart-ros)
-    systemctl --user restart web-rviz.service 2>/dev/null || pkill -f web_rviz.py || true
-    say "ROS/web restart requested";;
+    for svc in web-rviz camera-tune detr-detect; do systemctl --user restart "$svc.service" 2>/dev/null && say "restarted $svc" || say "no $svc.service (start manually, NOT humanlike)"; done;;
   new-pinggy)
-    pkill -f "free.pinggy.io" || true; sleep 2
-    nohup bash "$HOME/humanlike/pinggy.sh" >"$ROOT/.pinggy.log" 2>&1 &
-    for i in $(seq 1 30); do grep -Eo 'https://[a-z0-9.-]+\.run\.pinggy-free\.link' "$ROOT/.pinggy.log" | tail -1 && break; sleep 1; done;;
-  pinggy-loop) while true; do sleep 3000; "$0" new-pinggy; done;; # 50min rotate
+    say "Pinggy is opened by the operator separately; not touching humanlike";;
+  pinggy-loop) while true; do sleep 3000; bash "$ROOT/ab.sh" new-pinggy; done;; # 50min rotate
   *) echo "usage: $0 status|backup-a|sync-b|restore-a|restart-ros|new-pinggy|pinggy-loop"; exit 2;;
 esac
