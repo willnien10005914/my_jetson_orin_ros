@@ -551,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 item = CACHE.get(name) or {}
-                jpeg = item.get(key)
+                jpeg = item.get("jpeg")
                 count = int(item.get("count", 0))
                 # B: never resend the same frame; wait for a new seq instead
                 # of polling out duplicates that waste Wi-Fi/Pinggy bandwidth.
