@@ -106,12 +106,14 @@ class WebRviz(Node):
         self.enable_pub = self.create_publisher(Bool, "/detr/enable", ENABLE_QOS)
         self.yolo_pub = self.create_publisher(Bool, "/yolo/enable", ENABLE_QOS)
         self.depth_pub = self.create_publisher(Bool, "/depth/enable", ENABLE_QOS)
+        self.colorize_pub = self.create_publisher(Bool, "/colorize/enable", ENABLE_QOS)
         self.depth_click_pub = self.create_publisher(String, "/depth/click", 10)
         self.mode_pub = self.create_publisher(String, "/system/mode", 10)
         self.camera_pub = self.create_publisher(String, "/camera/cmd", 10)
         self.detr_enabled = False
         self.yolo_enabled = False
         self.depth_enabled = False
+        self.colorize_enabled = False
 
     def refresh_graph(self):
         topics = []
@@ -163,7 +165,7 @@ class WebRviz(Node):
             return
         type_name = match["types"][0]
         message_type = get_message(type_name)
-        qos = ENABLE_QOS if name in ("/detr/enable", "/yolo/enable", "/depth/enable") else IMAGE_QOS
+        qos = ENABLE_QOS if name in ("/detr/enable", "/yolo/enable", "/depth/enable", "/colorize/enable") else IMAGE_QOS
         subscription = self.create_subscription(
             message_type,
             name,
@@ -191,7 +193,7 @@ class WebRviz(Node):
             "count": count,
             "hz": None if hz is None else round(hz, 2),
         }
-        if isinstance(msg, String) and (name in ("/detr/stats", "/yolo/stats", "/depth/stats", "/system/stats", "/camera/tune") or name.startswith("/yolo/")):
+        if isinstance(msg, String) and (name in ("/detr/stats", "/yolo/stats", "/depth/stats", "/colorize/stats", "/system/stats", "/camera/tune") or name.startswith("/yolo/")):
             try:
                 payload["detail"] = json.loads(msg.data)
             except json.JSONDecodeError as exc:
@@ -273,6 +275,13 @@ class WebRviz(Node):
                 message.data = enabled
                 self.depth_enabled = enabled
                 self.depth_pub.publish(message)
+                continue
+            if isinstance(command, tuple) and command[0] == "colorize":
+                enabled = bool(command[1])
+                message = Bool()
+                message.data = enabled
+                self.colorize_enabled = enabled
+                self.colorize_pub.publish(message)
                 continue
             if isinstance(command, tuple) and command[0] == "depth_click":
                 message = String()
@@ -496,6 +505,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/vlm":
             self._json(200, vlm_state())
             return
+        if parsed.path == "/api/colorize":
+            self._json(200, colorize_state())
+            return
         if parsed.path == "/api/agent":
             self._json(200, agent_list())
             return
@@ -534,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/detr", "/api/yolo", "/api/detect", "/api/depth", "/api/system", "/api/camera", "/api/humanlike", "/api/ab", "/api/lowlight", "/api/vlm", "/api/agent"):
+        if parsed.path not in ("/api/detr", "/api/yolo", "/api/detect", "/api/depth", "/api/system", "/api/camera", "/api/humanlike", "/api/ab", "/api/lowlight", "/api/vlm", "/api/colorize", "/api/agent"):
             self._json(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -599,6 +611,11 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/vlm":
             VLM["enabled"] = bool(body.get("enabled")); VLM["last"] = 0.0
             self._json(200, vlm_state())
+            return
+        if parsed.path == "/api/colorize":
+            NODE.commands.put(("colorize", bool(body.get("enabled"))))
+            time.sleep(0.2)
+            self._json(200, colorize_state())
             return
         command = {}
         for key in ("brightness", "exposure", "gain"):
@@ -835,6 +852,19 @@ def depth_state():
     if NODE is not None:
         detail["requested"] = NODE.depth_enabled
     detail.setdefault("enabled", False)
+    return detail
+
+
+def colorize_state():
+    item = CACHE.get("/colorize/stats") or {}
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    detail = dict(detail)
+    if NODE is not None:
+        detail["requested"] = NODE.colorize_enabled
+    detail.setdefault("enabled", False)
+    detail.setdefault("model_ready", False)
+    detail.setdefault("source", "off")
+    detail.setdefault("topic", "/camera/colorized")
     return detail
 
 
@@ -1117,7 +1147,7 @@ PAGE = r"""<!DOCTYPE html>
         <button onclick="ab('restart-ros')" type="button">重啟 ROS</button>
         <button onclick="ab('new-pinggy')" type="button">新 Pinggy</button>
         <span id="ab-note"></span>
-        <label><input id="lowlight" type="checkbox"> B2 低光 AI 增強（預設關，跳幀）</label><span id="lowlight-note"></span> <label><input id="vlm" type="checkbox"> VLM 判斷畫面並上色（預設關，5秒抽幀）</label><span id="vlm-note"></span><div id="vlm-panel" style="margin:6px 0;padding:8px;border:1px solid #888;border-radius:8px">VLM 分析：等待開啟…</div><div id="vlm-compare" style="display:flex;gap:8px"><figure style="flex:1;margin:0">上色前<img id="vlm-before" style="width:100%"></figure><figure style="flex:1;margin:0">VLM上色後<img id="vlm-after" style="width:100%"></figure></div>
+        <label><input id="lowlight" type="checkbox"> B2 低光 AI 增強（預設關，跳幀）</label><span id="lowlight-note"></span> <label><input id="vlm" type="checkbox"> VLM 判斷畫面並上色（預設關，5秒抽幀）</label><span id="vlm-note"></span><div id="vlm-panel" style="margin:6px 0;padding:8px;border:1px solid #888;border-radius:8px">VLM 分析：等待開啟…</div><div id="vlm-compare" style="display:flex;gap:8px"><figure style="flex:1;margin:0">上色前<img id="vlm-before" style="width:100%"></figure><figure style="flex:1;margin:0">VLM上色後<img id="vlm-after" style="width:100%"></figure></div><div style="margin-top:6px"><label><input id="colorize" type="checkbox"> AI 上色預測 node（預設關，跳幀，/camera/colorized）</label><span id="colorize-note"></span><div id="colorize-panel" style="margin:6px 0;padding:8px;border:1px solid #888;border-radius:8px">AI 上色：等待開啟…（顏色為模型預測）</div><div style="display:flex;gap:8px"><figure style="flex:1;margin:0">原圖<img id="colorize-before" style="width:100%"></figure><figure style="flex:1;margin:0">AI 預測上色<img id="colorize-after" style="width:100%"></figure></div></div>
       </div>
       <div class="human">
         <button id="human-on" type="button">開啟 humanlike</button>
@@ -1597,6 +1627,17 @@ async function vlmPoll(){try{const d=await(await fetch("/api/vlm")).json();
  document.getElementById("vlm-panel").textContent=d.enabled?`VLM 分析結果｜場景：${d.scene}｜判斷：${d.verdict}｜品質分：${d.quality?.score??"-"}（亮度 ${d.quality?.luma??"-"} 對比 ${d.quality?.contrast??"-"}）｜judgments：${d.judgments}｜來源：${d.source}｜上色參數 gamma目標 ${d.params.gamma_target} 飽和 ${d.params.saturation} 暖色 ${d.params.warmth}｜${d.ms}ms`:"VLM 未開啟，勾選後每5秒分析並上色（顏色為推測）";
 }catch(e){document.getElementById("vlm-panel").textContent="VLM 讀取失敗："+e;}}
 vlmPoll();setInterval(vlmPoll,2000);
+let colorizeHoldUntil=0,colorizeUserChecked=null;
+document.getElementById("colorize").addEventListener("change", async (e)=>{
+ colorizeUserChecked=e.target.checked;colorizeHoldUntil=Date.now()+8000;
+ const r=await fetch("/api/colorize",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:colorizeUserChecked})});
+ const d=await r.json();document.getElementById("colorize-note").textContent=colorizeUserChecked?"AI 上色開（顏色預測）":"AI 上色關";});
+async function colorizePoll(){try{const d=await(await fetch("/api/colorize")).json();
+ if(Date.now()>colorizeHoldUntil&&document.activeElement!==document.getElementById("colorize"))document.getElementById("colorize").checked=!!(d.enabled||d.requested);
+ document.getElementById("colorize-panel").textContent=(d.enabled||d.requested)?`AI 上色｜來源：${d.source}｜模型就緒：${d.model_ready?"是":"否（fallback/載入中）"}｜推論：${d.inference_ms??"-"}ms 每${d.every_n_frames??3}幀｜已發布：${d.published??0}｜飽和 ${d.saturation_before??"-"}→${d.saturation_after??"-"}｜camera ${d.camera_hz??"-"}Hz${d.error?"｜"+d.error:""}`:"AI 上色未開啟，勾選後 colorize node 以模型預測顏色發布 /camera/colorized（顏色為推測，不餵 YOLO/DETR）";
+}catch(e){document.getElementById("colorize-panel").textContent="AI 上色讀取失敗："+e;}}
+colorizePoll();setInterval(colorizePoll,2000);
+setInterval(()=>{const t=Date.now();document.getElementById("colorize-before").src="/snapshot.jpg?name=/image_raw&original=1&t="+t;document.getElementById("colorize-after").src="/snapshot.jpg?name=/camera/colorized&t="+t;},3000);
 setInterval(()=>{const t=Date.now();document.getElementById("vlm-before").src="/snapshot.jpg?name=/image_raw&original=1&t="+t;document.getElementById("vlm-after").src="/snapshot.jpg?name=/image_raw&t="+t;},3000);
 document.getElementById("lowlight").addEventListener("change", async (e)=>{
  const r=await fetch("/api/lowlight",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
@@ -1631,7 +1672,7 @@ def spin_loop():
             except Exception as exc:
                 NODE.get_logger().error(f"graph refresh failed: {exc}")
             next_graph = now + 1.0
-        for topic in ("/image_raw", "/detr/stats", "/yolo/stats", "/depth/stats", "/system/stats", "/camera/tune"):
+        for topic in ("/image_raw", "/detr/stats", "/yolo/stats", "/depth/stats", "/colorize/stats", "/system/stats", "/camera/tune"):
             if topic not in NODE.watched:
                 NODE.commands.put(("watch", topic))
         NODE.pump()

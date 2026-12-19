@@ -7,3 +7,5 @@ log/
 .venv/
 agent_chat/
 *.sqlite
+colorize/models/
+*.caffemodel
