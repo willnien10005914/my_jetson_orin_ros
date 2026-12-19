@@ -19,9 +19,9 @@ case "${1:-status}" in
     say "B synced: $(git -C "$ROOT" rev-parse --short HEAD)";;
   restore-a)
     [ -d "$A_DIR" ] || { say "no A backup"; exit 1; }
-    rsync -a --exclude .git "$A_DIR/" "$ROOT/"; say "A restored - now restart: bash ab.sh restart-ros (web_rviz+camera_tune+detr), then check /api/ab";;
+    rsync -a --exclude .git "$A_DIR/" "$ROOT/"; say "A restored - now restart web_rviz, camera_tune, detr, yolo_detect and depth_estimate, then check /api/ab";;
   restart-ros)
-    for svc in web-rviz camera-tune detr-detect; do systemctl --user restart "$svc.service" 2>/dev/null && say "restarted $svc" || say "no $svc.service (start manually, NOT humanlike)"; done;;
+    for svc in web-rviz camera-tune detr-detect yolo-detect depth-estimate; do systemctl --user restart "$svc.service" 2>/dev/null && say "restarted $svc" || say "no $svc.service (start manually, NOT humanlike)"; done;;
   new-pinggy)
     say "Pinggy is opened by the operator separately; not touching humanlike";;
   pinggy-loop) while true; do sleep 3000; bash "$ROOT/ab.sh" new-pinggy; done;; # 50min rotate

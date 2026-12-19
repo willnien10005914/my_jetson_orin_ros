@@ -1,8 +1,9 @@
 # Jetson Orin ROS A/B 與優化（B 版第一輪）
 
 ## ⚠️ 順序不可顛倒
-實機 A 版比 GitHub repo 新：實機有 YOLO / depth / detect 端點，
-repo `main`（5da672b）沒有。**絕不能直接把 repo sync 上實機**，會倒退功能。
+`muse` 已包含 YOLO11n、單目深度與 web RViz 的偵測／深度控制。
+`main`（5da672b）沒有這些功能。**不要把 `main` sync 上實機**，會倒退功能。
+`./ab.sh sync-b` 只快轉 `muse`。
 
 1. **先備份 A**（在 Jetson、repo 目錄內）：
    ```bash
@@ -53,3 +54,9 @@ repo `main`（5da672b）沒有。**絕不能直接把 repo sync 上實機**，�
 - web 勾選「VLM 判斷畫面並上色」預設關；每 5 秒 320px 抽幀判斷場景/亮度/色彩，參數（gamma_target/saturation/warmth）驅動 B2 上色，只作用顯示串流，不餵 YOLO/DETR。
 - /api/vlm GET/POST；取消勾選即關，restore-a 可還原。
 - 真 VLM：設 JETSON_VLM_CMD（吃 JPEG 路徑、印 JSON），模型下載需 Will 核準；建議 SmolVLM-256M 或 Qwen2-VL-2B INT4（Orin 記憶體緊，優先 SmolVLM）。
+
+## YOLO11n 與單目深度（muse）
+- `yolo_detect/run_yolo.sh`：CUDA 上跑 YOLO11n，訂閱 `/image_raw`，開關為 `/yolo/enable`，統計在 `/yolo/stats`。權重是同目錄的 `yolo11n.pt`。
+- `depth_estimate/run_depth.sh`：Depth Anything V2 Small，開關為 `/depth/enable`，點選座標走 `/depth/click`，彩色深度圖在 `/depth/image`。數字是相對深度，越大越近，不是公尺。模型由 Hugging Face 快取載入。
+- web RViz（埠 8090）可開 YOLO 或 DETR（兩者互斥）、開深度圖層，並在畫面上點一下讀該處深度。
+- 這三個程序與 `camera_tune`、`detr_detect`、`system_monitor` 目前是直接啟動，不是 user systemd 服務。

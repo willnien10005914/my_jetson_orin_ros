@@ -104,9 +104,14 @@ class WebRviz(Node):
         self.watched = {}
         self.commands = queue.Queue()
         self.enable_pub = self.create_publisher(Bool, "/detr/enable", ENABLE_QOS)
+        self.yolo_pub = self.create_publisher(Bool, "/yolo/enable", ENABLE_QOS)
+        self.depth_pub = self.create_publisher(Bool, "/depth/enable", ENABLE_QOS)
+        self.depth_click_pub = self.create_publisher(String, "/depth/click", 10)
         self.mode_pub = self.create_publisher(String, "/system/mode", 10)
         self.camera_pub = self.create_publisher(String, "/camera/cmd", 10)
         self.detr_enabled = False
+        self.yolo_enabled = False
+        self.depth_enabled = False
 
     def refresh_graph(self):
         topics = []
@@ -127,8 +132,10 @@ class WebRviz(Node):
                 kind = "camera"
             elif name.startswith("/system"):
                 kind = "system"
-            elif name.startswith("/detr"):
+            elif name.startswith("/detr") or name.startswith("/yolo"):
                 kind = "detr"
+            elif name.startswith("/depth"):
+                kind = "camera"
             elif any(type_name.endswith("/Image") for type_name in types):
                 kind = "image"
             else:
@@ -156,7 +163,7 @@ class WebRviz(Node):
             return
         type_name = match["types"][0]
         message_type = get_message(type_name)
-        qos = ENABLE_QOS if name == "/detr/enable" else IMAGE_QOS
+        qos = ENABLE_QOS if name in ("/detr/enable", "/yolo/enable", "/depth/enable") else IMAGE_QOS
         subscription = self.create_subscription(
             message_type,
             name,
@@ -184,12 +191,12 @@ class WebRviz(Node):
             "count": count,
             "hz": None if hz is None else round(hz, 2),
         }
-        if isinstance(msg, String) and (name in ("/detr/stats", "/system/stats", "/camera/tune") or name.startswith("/yolo/")):
+        if isinstance(msg, String) and (name in ("/detr/stats", "/yolo/stats", "/depth/stats", "/system/stats", "/camera/tune") or name.startswith("/yolo/")):
             try:
                 payload["detail"] = json.loads(msg.data)
             except json.JSONDecodeError as exc:
                 payload["detail"] = {"error": str(exc), "data": msg.data}
-            if name.startswith("/detr"):
+            if name.startswith("/detr") or name.startswith("/yolo"):
                 payload["kind"] = "detr"
             elif name.startswith("/system"):
                 payload["kind"] = "system"
@@ -242,6 +249,35 @@ class WebRviz(Node):
                 message.data = enabled
                 self.detr_enabled = enabled
                 self.enable_pub.publish(message)
+                if enabled:
+                    self.yolo_enabled = False
+                    other = Bool()
+                    other.data = False
+                    self.yolo_pub.publish(other)
+                continue
+            if isinstance(command, tuple) and command[0] == "yolo":
+                enabled = bool(command[1])
+                message = Bool()
+                message.data = enabled
+                self.yolo_enabled = enabled
+                self.yolo_pub.publish(message)
+                if enabled:
+                    self.detr_enabled = False
+                    other = Bool()
+                    other.data = False
+                    self.enable_pub.publish(other)
+                continue
+            if isinstance(command, tuple) and command[0] == "depth":
+                enabled = bool(command[1])
+                message = Bool()
+                message.data = enabled
+                self.depth_enabled = enabled
+                self.depth_pub.publish(message)
+                continue
+            if isinstance(command, tuple) and command[0] == "depth_click":
+                message = String()
+                message.data = json.dumps(command[1])
+                self.depth_click_pub.publish(message)
                 continue
             if isinstance(command, tuple) and command[0] == "system":
                 message = String()
@@ -436,6 +472,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/detr":
             self._json(200, detr_state())
             return
+        if parsed.path == "/api/yolo":
+            self._json(200, yolo_state())
+            return
+        if parsed.path == "/api/depth":
+            self._json(200, depth_state())
+            return
         if parsed.path == "/api/system":
             self._json(200, system_state())
             return
@@ -492,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/detr", "/api/system", "/api/camera", "/api/humanlike", "/api/ab", "/api/lowlight", "/api/vlm", "/api/agent"):
+        if parsed.path not in ("/api/detr", "/api/yolo", "/api/detect", "/api/depth", "/api/system", "/api/camera", "/api/humanlike", "/api/ab", "/api/lowlight", "/api/vlm", "/api/agent"):
             self._json(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -506,6 +548,29 @@ class Handler(BaseHTTPRequestHandler):
             NODE.commands.put(("detr", bool(body.get("enabled"))))
             time.sleep(0.15)
             self._json(200, detr_state())
+            return
+        if parsed.path == "/api/yolo":
+            NODE.commands.put(("yolo", bool(body.get("enabled"))))
+            time.sleep(0.15)
+            self._json(200, yolo_state())
+            return
+        if parsed.path == "/api/detect":
+            model = str(body.get("model") or "off")
+            if model not in ("detr", "yolo", "off"):
+                self._json(400, {"error": "model must be detr, yolo, or off"})
+                return
+            NODE.commands.put(("detr", model == "detr"))
+            NODE.commands.put(("yolo", model == "yolo"))
+            time.sleep(0.2)
+            self._json(200, {"model": model, "detr": detr_state(), "yolo": yolo_state()})
+            return
+        if parsed.path == "/api/depth":
+            if "enabled" in body:
+                NODE.commands.put(("depth", bool(body.get("enabled"))))
+            if "click" in body and isinstance(body.get("click"), dict):
+                NODE.commands.put(("depth_click", body["click"]))
+            time.sleep(2.0 if "click" in body else 0.2)
+            self._json(200, depth_state())
             return
         if parsed.path == "/api/system":
             try:
@@ -753,6 +818,26 @@ def system_state():
     return dict(detail)
 
 
+def yolo_state():
+    item = CACHE.get("/yolo/stats") or {}
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    detail = dict(detail)
+    if NODE is not None:
+        detail["requested"] = NODE.yolo_enabled
+    detail.setdefault("enabled", False)
+    return detail
+
+
+def depth_state():
+    item = CACHE.get("/depth/stats") or {}
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    detail = dict(detail)
+    if NODE is not None:
+        detail["requested"] = NODE.depth_enabled
+    detail.setdefault("enabled", False)
+    return detail
+
+
 def detr_state():
     item = CACHE.get("/detr/stats") or {}
     # honest metrics: camera_hz=new frames received, stream_fps=web resend rate
@@ -982,6 +1067,8 @@ PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <button id="detr-on" type="button">開啟 DETR</button>
           <button id="detr-off" type="button">關閉 DETR</button>
+          <button id="yolo-on" type="button">開啟 YOLO</button>
+          <button id="yolo-off" type="button">關閉 YOLO</button>
         </div>
       </div>
       <div class="perf">
@@ -995,6 +1082,12 @@ PAGE = r"""<!DOCTYPE html>
           <div>Camera <span id="on-hz">--</span> Hz</div>
           <div>DETR <span id="on-fps">--</span> FPS</div>
           <div>推論 <span id="on-ms">--</span> ms</div>
+        </div>
+        <div class="card" id="card-yolo">
+          <b>YOLO11n · CUDA</b>
+          <div>Camera <span id="yolo-hz">--</span> Hz</div>
+          <div>YOLO <span id="yolo-fps">--</span> FPS</div>
+          <div>推論 <span id="yolo-ms">--</span> ms</div>
         </div>
       </div>
       <div class="cam">
@@ -1010,6 +1103,12 @@ PAGE = r"""<!DOCTYPE html>
           <label><input id="cam-edge" type="checkbox" checked> 邊緣加強</label>
         </div>
         <div id="cam-note">OpenCV 依亮度判斷環境</div>
+      </div>
+      <div class="human">
+        <button id="depth-on" type="button">開啟深度</button>
+        <button id="depth-off" type="button">關閉深度</button>
+        <label><input id="depth-layer" type="checkbox"> 深度圖層</label>
+        <span id="depth-note">在影像上點一下，可看該處相對深度</span>
       </div>
       <div class="human">
         <button onclick="ab('backup-a')" type="button">備份 A 版</button>
@@ -1054,6 +1153,7 @@ const detailEl = document.getElementById("detail");
 const titleEl = document.getElementById("title");
 const cardOff = document.getElementById("card-off");
 const cardOn = document.getElementById("card-on");
+const cardYolo = document.getElementById("card-yolo");
 const player = document.getElementById("player");
 const playerImg = document.getElementById("player-img");
 let topics = [];
@@ -1061,6 +1161,11 @@ let selected = null;
 let img = null;
 let boxesEl = null;
 let detrOn = false;
+let yoloOn = false;
+let depthLayer = false;
+let activeDetections = [];
+let imageWidth = 1280;
+let imageHeight = 960;
 let detrHoldUntil = 0;
 let boxSig = "";
 let cameraHoldUntil = 0;
@@ -1099,6 +1204,7 @@ function showImage(name) {
     img = document.getElementById("camera");
     boxesEl = document.getElementById("boxes");
     document.getElementById("zoom").onclick = openPlayer;
+    img.onclick = onImageClick;
   }
   const next = "/stream.mjpg?name=" + encodeURIComponent(name) + "&t=" + Date.now();
   if (img.dataset.name !== name) {
@@ -1143,8 +1249,11 @@ function showNum(id, value, digits) {
 
 function drawBoxes(stats) {
   if (!boxesEl) return;
-  const detections = detrOn ? (stats.detections || []) : [];
-  const sig = JSON.stringify(detections) + ":" + detrOn;
+  const detections = (detrOn || yoloOn) ? (stats.detections || []) : [];
+  activeDetections = detections;
+  if (stats.image_width) imageWidth = stats.image_width;
+  if (stats.image_height) imageHeight = stats.image_height;
+  const sig = JSON.stringify(detections) + ":" + detrOn + ":" + yoloOn;
   if (sig === boxSig) return;
   boxSig = sig;
   const width = stats.image_width || 1;
@@ -1162,24 +1271,110 @@ function drawBoxes(stats) {
 }
 
 function paintDetr(enabled) {
-  detrOn = enabled;
-  cardOff.classList.toggle("live", !enabled);
-  cardOn.classList.toggle("live", enabled);
-  if (!enabled) drawBoxes({detections: []});
+  paintDetector(enabled ? "detr" : (yoloOn ? "yolo" : "off"));
+}
+
+function paintDetector(model) {
+  detrOn = model === "detr";
+  yoloOn = model === "yolo";
+  cardOff.classList.toggle("live", !detrOn && !yoloOn);
+  cardOn.classList.toggle("live", detrOn);
+  cardYolo.classList.toggle("live", yoloOn);
+  if (!detrOn && !yoloOn) drawBoxes({detections: []});
+}
+
+async function setDetector(model) {
+  detrHoldUntil = Date.now() + 1500;
+  paintDetector(model);
+  await fetch("/api/detect", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({model})
+  });
 }
 
 async function setDetr(enabled) {
+  await setDetector(enabled ? "detr" : (yoloOn ? "yolo" : "off"));
+}
+
+async function setYolo(enabled) {
+  await setDetector(enabled ? "yolo" : (detrOn ? "detr" : "off"));
+}
+
+document.getElementById("detr-on").onclick = () => setDetector("detr");
+document.getElementById("detr-off").onclick = async () => {
   detrHoldUntil = Date.now() + 1500;
-  paintDetr(enabled);
+  if (!yoloOn) paintDetector("off");
   await fetch("/api/detr", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled: false})
+  });
+};
+document.getElementById("yolo-on").onclick = () => setDetector("yolo");
+document.getElementById("yolo-off").onclick = async () => {
+  detrHoldUntil = Date.now() + 1500;
+  if (!detrOn) paintDetector("off");
+  await fetch("/api/yolo", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled: false})
+  });
+};
+
+function hitDetection(x, y) {
+  return activeDetections.find((item) => {
+    const [x1, y1, x2, y2] = item.box;
+    return x >= x1 && x <= x2 && y >= y1 && y <= y2;
+  }) || null;
+}
+
+async function onImageClick(event) {
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  const x = (event.clientX - rect.left) / rect.width * imageWidth;
+  const y = (event.clientY - rect.top) / rect.height * imageHeight;
+  const hit = hitDetection(x, y);
+  document.getElementById("depth-note").textContent = "深度計算中";
+  const response = await fetch("/api/depth", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({click: {x, y, box: hit ? hit.box : null, label: hit ? hit.label : ""}})
+  });
+  const stats = await response.json();
+  paintDepth(stats);
+}
+
+function paintDepth(stats) {
+  const click = stats.click;
+  const note = document.getElementById("depth-note");
+  if (stats.error) {
+    note.textContent = stats.error;
+    return;
+  }
+  if (!click) {
+    note.textContent = stats.model_ready ? "在影像上點一下，可看該處相對深度" : "深度模型載入中";
+    return;
+  }
+  const name = click.label ? click.label + " · " : "";
+  const objectText = click.object_relative == null ? "" : " · 物件 " + click.object_relative;
+  note.textContent = name + "相對深度 " + click.relative + objectText + " · 比畫面 " + click.nearer_percent + "% 更近 · 非公尺";
+}
+
+async function setDepth(enabled) {
+  depthLayer = enabled;
+  document.getElementById("depth-layer").checked = enabled;
+  await fetch("/api/depth", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({enabled})
   });
+  if (img) showImage(cameraTopic());
 }
 
-document.getElementById("detr-on").onclick = () => setDetr(true);
-document.getElementById("detr-off").onclick = () => setDetr(false);
+document.getElementById("depth-on").onclick = () => setDepth(true);
+document.getElementById("depth-off").onclick = () => setDepth(false);
+document.getElementById("depth-layer").onchange = () => setDepth(document.getElementById("depth-layer").checked);
 
 async function selectTopic(name) {
   selected = name;
@@ -1188,6 +1383,7 @@ async function selectTopic(name) {
 }
 
 function cameraTopic() {
+  if (depthLayer) return "/depth/image";
   const enhanced = document.getElementById("cam-gray").checked || cameraAutoGray || cameraAutoEnhance;
   return enhanced ? "/camera/enhanced" : "/image_raw";
 }
@@ -1199,7 +1395,7 @@ async function refreshDetail() {
   titleEl.textContent = item.name || selected;
   const imageTopic = item.kind === "image" || (item.type || "").endsWith("/Image");
   const keepCamera = selected.startsWith("/detr/") || selected.startsWith("/camera/") || selected.startsWith("/yolo/") || selected.startsWith("/depth"); // stats topics keep camera image visible
-  const cameraView = selected === "/image_raw" || selected === "/camera/enhanced" || keepCamera;
+  const cameraView = selected === "/image_raw" || selected === "/camera/enhanced" || selected === "/depth/image" || keepCamera;
   if (cameraView) showImage(cameraTopic());
   else if (imageTopic) showImage(selected);
   else if (item.type) clearImage();
@@ -1209,17 +1405,38 @@ async function refreshDetail() {
 
 async function refreshDetr() {
   const response = await fetch("/api/detr");
+  const yoloResponse = await fetch("/api/yolo");
   const stats = await response.json();
+  const yolo = await yoloResponse.json();
   const off = stats.off || {};
   const on = stats.on || {};
+  const yoloOnStats = yolo.on || {};
   showNum("off-hz", off.camera_hz, 2);
   showNum("off-fps", off.fps, 2);
   showNum("on-hz", on.camera_hz, 2);
   showNum("on-fps", on.fps, 2);
   showNum("on-ms", on.inference_ms, 1);
+  showNum("yolo-hz", yoloOnStats.camera_hz || (yolo.off || {}).camera_hz, 2);
+  showNum("yolo-fps", yoloOnStats.fps, 2);
+  showNum("yolo-ms", yoloOnStats.inference_ms, 1);
   if (stats.error) statusEl.textContent = stats.error;
-  if (Date.now() > detrHoldUntil && typeof stats.enabled === "boolean") paintDetr(stats.enabled);
-  drawBoxes(stats);
+  if (yolo.error) statusEl.textContent = yolo.error;
+  if (Date.now() > detrHoldUntil) {
+    if (yolo.enabled) paintDetector("yolo");
+    else if (stats.enabled) paintDetector("detr");
+    else paintDetector("off");
+  }
+  drawBoxes(yolo.enabled ? yolo : stats);
+}
+
+async function refreshDepth() {
+  const response = await fetch("/api/depth");
+  const stats = await response.json();
+  if (typeof stats.enabled === "boolean" && document.activeElement !== document.getElementById("depth-layer")) {
+    depthLayer = stats.enabled;
+    document.getElementById("depth-layer").checked = stats.enabled;
+  }
+  if (stats.click) paintDepth(stats);
 }
 
 refreshTopics().then(() => {
@@ -1229,6 +1446,7 @@ refreshTopics().then(() => {
 setInterval(() => refreshTopics().catch(() => { statusEl.textContent = "topic list unavailable"; }), 2000);
 setInterval(() => refreshDetail().catch(() => {}), 700);
 setInterval(() => refreshDetr().catch(() => {}), 400);
+setInterval(() => refreshDepth().catch(() => {}), 800);
 const modeEl = document.getElementById("sys-mode");
 let modeSig = "";
 modeEl.onchange = async () => {
@@ -1317,7 +1535,7 @@ async function refreshCamera() {
     "環境 " + scene + " · 亮度 " + luma + (stats.highlight == null ? "" : " · 最亮 " + stats.highlight) + (stats.edge ? " · 邊緣加強" : "") + (stats.auto_gray ? " · 自動灰階" : "") + (stats.error ? " · " + stats.error : "");
   cameraAutoGray = Boolean(stats.auto_gray);
   cameraAutoEnhance = Boolean(stats.auto_enhance);
-  if (img && (img.dataset.name === "/image_raw" || img.dataset.name === "/camera/enhanced")) {
+  if (img && (img.dataset.name === "/image_raw" || img.dataset.name === "/camera/enhanced" || img.dataset.name === "/depth/image")) {
     const want = cameraTopic();
     if (img.dataset.name !== want) showImage(want);
   }
@@ -1413,7 +1631,7 @@ def spin_loop():
             except Exception as exc:
                 NODE.get_logger().error(f"graph refresh failed: {exc}")
             next_graph = now + 1.0
-        for topic in ("/image_raw", "/detr/stats", "/system/stats", "/camera/tune"):
+        for topic in ("/image_raw", "/detr/stats", "/yolo/stats", "/depth/stats", "/system/stats", "/camera/tune"):
             if topic not in NODE.watched:
                 NODE.commands.put(("watch", topic))
         NODE.pump()
