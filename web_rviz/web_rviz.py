@@ -1278,7 +1278,7 @@ const grayEl = document.getElementById("cam-gray");
 const edgeEl = document.getElementById("cam-edge");
 
 async function postCamera(body) {
-  cameraHoldUntil = Date.now() + 1200;
+  cameraHoldUntil = Date.now() + 6000;
   await fetch("/api/camera", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -1369,10 +1369,13 @@ refreshHumanlike().catch(() => {});
 async function ab(action){document.getElementById("ab-note").textContent=action+" 執行中…";
  const r=await fetch("/api/ab",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
  const s=await r.json();document.getElementById("ab-note").textContent=(s.output||s.error||"").slice(-300);}
+let vlmHoldUntil=0,vlmUserChecked=null;
 document.getElementById("vlm").addEventListener("change", async (e)=>{
- const r=await fetch("/api/vlm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
- const d=await r.json();document.getElementById("vlm-note").textContent=d.enabled?"VLM 上色開（顏色推測）":"VLM 關";vlmPoll();});
-async function vlmPoll(){try{const d=await(await fetch("/api/vlm")).json();document.getElementById("vlm").checked=!!d.enabled;
+ vlmUserChecked=e.target.checked;vlmHoldUntil=Date.now()+8000;
+ const r=await fetch("/api/vlm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:vlmUserChecked})});
+ const d=await r.json();document.getElementById("vlm-note").textContent=d.enabled?"VLM 上色開（顏色推測）":"VLM 關";});
+async function vlmPoll(){try{const d=await(await fetch("/api/vlm")).json();
+ if(Date.now()>vlmHoldUntil&&document.activeElement!==document.getElementById("vlm"))document.getElementById("vlm").checked=!!d.enabled;
  document.getElementById("vlm-panel").textContent=d.enabled?`VLM 分析結果｜場景：${d.scene}｜判斷：${d.verdict}｜品質分：${d.quality?.score??"-"}（亮度 ${d.quality?.luma??"-"} 對比 ${d.quality?.contrast??"-"}）｜judgments：${d.judgments}｜來源：${d.source}｜上色參數 gamma目標 ${d.params.gamma_target} 飽和 ${d.params.saturation} 暖色 ${d.params.warmth}｜${d.ms}ms`:"VLM 未開啟，勾選後每5秒分析並上色（顏色為推測）";
 }catch(e){document.getElementById("vlm-panel").textContent="VLM 讀取失敗："+e;}}
 vlmPoll();setInterval(vlmPoll,2000);
