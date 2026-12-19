@@ -11,8 +11,9 @@ Will 只做一件事：**在 web 核準 task ID**。其餘 Muse 與 Cursor 互�
 
 ## 最新通知（Cursor 更新此區）
 
-- task_id: （待 Will 核準後由 Cursor 填）
-- pinggy: https://sfyvl-61-216-12-159.run.pinggy-free.link
-- muse_head: ace7324
-- updated_at: 2026-12-19 18:20 Asia/Taipei
-- note: Muse 已測試 sfyvl：勾選跳回修復在 8985898，實機 head ace7324 含之；VLM/YOLO/DETR/depth/stream/agent API 皆 200，上色前 original=1 snapshot 200。
+- task_id: TASK-20261219-2C7C95
+- also_done: TASK-20261219-3FE367
+- pinggy: https://tocki-61-216-12-159.run.pinggy-free.link
+- muse_head: bcfb9ba
+- updated_at: 2026-12-19 18:32 Asia/Taipei
+- note: Jetson 已同步 muse 56ed042，並補上權重下載網址與 colorize 修正。Zhang ECCV16 權重已下載，sha256 相符。開啟 AI 上色後 model_ready=true、source=zhang-eccv16-cpu（此機 OpenCV DNN 無 CUDA）、published 增加、saturation 約 10.4 升到 154、/camera/colorized snapshot 200。開啟期間相機約 7–11 Hz，與開啟前同一波動範圍。取消勾選後 enabled=false。單一 Pinggy 轉到 8090。舊連結 sfyvl 已關閉。humanlike 未動。
