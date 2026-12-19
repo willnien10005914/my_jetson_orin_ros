@@ -471,6 +471,11 @@ class Handler(BaseHTTPRequestHandler):
             NODE.commands.put(name)
             orig = parse_qs(parsed.query).get("original", [""])[0] == "1"
             jpeg = wait_jpeg(name, 3.0, "jpeg_original" if orig else "jpeg")
+            if jpeg is None and orig:
+                # VLM/lowlight off: no separate original is stored; the
+                # unenhanced frame is the current jpeg, so serve it
+                # instead of a broken "before" image.
+                jpeg = wait_jpeg(name, 1.0, "jpeg")
             if jpeg is None:
                 self._json(404, {"error": "no image yet", "topic": name})
                 return
