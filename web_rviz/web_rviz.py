@@ -203,6 +203,8 @@ class WebRviz(Node):
                 if VLM["enabled"]:
                     vlm_judge(frame)  # low-freq, cached params
                 if LOWLIGHT["enabled"] or VLM["enabled"]:
+                    ok0, enc0 = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+                    if ok0: payload["jpeg_original"] = enc0.tobytes()
                     frame = lowlight_enhance(frame, count)
                 payload["vlm"] = vlm_state()
                 payload["quality"] = quality_score(frame)
@@ -270,7 +272,7 @@ def lowlight_enhance(frame, seq):
     if seq % 3 == 0 or LOWLIGHT["lut"] is None:
         small = cv2.cvtColor(cv2.resize(frame, (320, 240)), cv2.COLOR_BGR2GRAY)
         luma = max(8.0, float(small.mean()))
-        gamma = max(0.45, min(1.0, (luma / (VLM["params"]["gamma_target"] if VLM["enabled"] else 110.0)) ** 0.65))  # darker -> stronger lift
+        gamma = max(0.45, min(1.0, (luma / (VLM["params"]["gamma_target"] if VLM["enabled"] else 130.0)) ** 0.9))  # darker -> stronger lift
         LOWLIGHT["gamma"] = round(gamma, 3)
         LOWLIGHT["lut"] = np.array([min(255, int(255 * (i / 255.0) ** gamma)) for i in range(256)], dtype=np.uint8)
         out = cv2.LUT(frame, LOWLIGHT["lut"])
@@ -326,8 +328,8 @@ def vlm_judge(frame):
     luma = q["luma"]
     scene = "低光室內" if luma < 60 else "室內" if luma < 160 else "明亮/室外"
     # color suggestion: lift dark, boost saturation when washed out, warm if blue-cast
-    VLM["params"] = {"gamma_target": 115.0 if luma < 60 else 105.0,
-                     "saturation": round(1.6 if abs(r-b) < 8 else 1.35, 2),
+    VLM["params"] = {"gamma_target": 150.0 if luma < 60 else 130.0,
+                     "saturation": round(2.0 if abs(r-b) < 8 else 1.35, 2),
                      "warmth": round(max(-0.15, min(0.15, (b - r) / 200.0)), 3)}
     VLM["scene"] = scene; VLM["verdict"] = q["verdict"]; VLM["quality"] = q
     cmd = os.environ.get("JETSON_VLM_CMD")
@@ -467,7 +469,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/snapshot.jpg":
             name = parse_qs(parsed.query).get("name", ["/image_raw"])[0]
             NODE.commands.put(name)
-            jpeg = wait_jpeg(name, 3.0)
+            orig = parse_qs(parsed.query).get("original", [""])[0] == "1"
+            jpeg = wait_jpeg(name, 3.0, "jpeg_original" if orig else "jpeg")
             if jpeg is None:
                 self._json(404, {"error": "no image yet", "topic": name})
                 return
@@ -548,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 item = CACHE.get(name) or {}
-                jpeg = item.get("jpeg")
+                jpeg = item.get(key)
                 count = int(item.get("count", 0))
                 # B: never resend the same frame; wait for a new seq instead
                 # of polling out duplicates that waste Wi-Fi/Pinggy bandwidth.
@@ -583,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def public_item(item, name):
-    published = {key: value for key, value in item.items() if key != "jpeg"}
+    published = {key: value for key, value in item.items() if key not in ("jpeg","jpeg_original")}
     published.setdefault("name", name)
     published["has_image"] = bool(item.get("jpeg"))
     return published
@@ -764,11 +767,11 @@ def detr_state():
     return detail
 
 
-def wait_jpeg(name, timeout):
+def wait_jpeg(name, timeout, key="jpeg"):
     deadline = time.time() + timeout
     while time.time() < deadline:
         item = CACHE.get(name) or {}
-        jpeg = item.get("jpeg")
+        jpeg = item.get(key)
         if jpeg:
             return jpeg
         time.sleep(0.05)
@@ -1010,7 +1013,7 @@ PAGE = r"""<!DOCTYPE html>
         <button onclick="ab('restart-ros')" type="button">重啟 ROS</button>
         <button onclick="ab('new-pinggy')" type="button">新 Pinggy</button>
         <span id="ab-note"></span>
-        <label><input id="lowlight" type="checkbox"> B2 低光 AI 增強（預設關，跳幀）</label><span id="lowlight-note"></span> <label><input id="vlm" type="checkbox"> VLM 判斷畫面並上色（預設關，5秒抽幀）</label><span id="vlm-note"></span>
+        <label><input id="lowlight" type="checkbox"> B2 低光 AI 增強（預設關，跳幀）</label><span id="lowlight-note"></span> <label><input id="vlm" type="checkbox"> VLM 判斷畫面並上色（預設關，5秒抽幀）</label><span id="vlm-note"></span><div id="vlm-panel" style="margin:6px 0;padding:8px;border:1px solid #888;border-radius:8px">VLM 分析：等待開啟…</div><div id="vlm-compare" style="display:flex;gap:8px"><figure style="flex:1;margin:0">上色前<img id="vlm-before" style="width:100%"></figure><figure style="flex:1;margin:0">VLM上色後<img id="vlm-after" style="width:100%"></figure></div>
       </div>
       <div class="human">
         <button id="human-on" type="button">開啟 humanlike</button>
@@ -1363,7 +1366,12 @@ async function ab(action){document.getElementById("ab-note").textContent=action+
  const s=await r.json();document.getElementById("ab-note").textContent=(s.output||s.error||"").slice(-300);}
 document.getElementById("vlm").addEventListener("change", async (e)=>{
  const r=await fetch("/api/vlm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
- const d=await r.json();document.getElementById("vlm-note").textContent=d.enabled?"VLM 上色開（顏色推測）":"VLM 關";});
+ const d=await r.json();document.getElementById("vlm-note").textContent=d.enabled?"VLM 上色開（顏色推測）":"VLM 關";vlmPoll();});
+async function vlmPoll(){try{const d=await(await fetch("/api/vlm")).json();document.getElementById("vlm").checked=!!d.enabled;
+ document.getElementById("vlm-panel").textContent=d.enabled?`VLM 分析結果｜場景：${d.scene}｜判斷：${d.verdict}｜品質分：${d.quality?.score??"-"}（亮度 ${d.quality?.luma??"-"} 對比 ${d.quality?.contrast??"-"}）｜judgments：${d.judgments}｜來源：${d.source}｜上色參數 gamma目標 ${d.params.gamma_target} 飽和 ${d.params.saturation} 暖色 ${d.params.warmth}｜${d.ms}ms`:"VLM 未開啟，勾選後每5秒分析並上色（顏色為推測）";
+}catch(e){document.getElementById("vlm-panel").textContent="VLM 讀取失敗："+e;}}
+vlmPoll();setInterval(vlmPoll,2000);
+setInterval(()=>{const t=Date.now();document.getElementById("vlm-before").src="/snapshot.jpg?name=/image_raw&original=1&t="+t;document.getElementById("vlm-after").src="/snapshot.jpg?name=/image_raw&t="+t;},3000);
 document.getElementById("lowlight").addEventListener("change", async (e)=>{
  const r=await fetch("/api/lowlight",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:e.target.checked})});
  const d=await r.json();document.getElementById("lowlight-note").textContent=d.enabled?"低光增強開（顏色為推測）":"低光增強關";});
