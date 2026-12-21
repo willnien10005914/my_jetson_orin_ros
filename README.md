@@ -359,6 +359,9 @@ bash ab.sh restore-a    # 還原 A 之後要重啟各節點
 **埠 8090 被占用**  
 `ss -lntp | grep 8090`，然後 `bash stop_all.sh`。
 
+**`AMENT_TRACE_SETUP_FILES: unbound variable`**  
+這是 ROS 2 `setup.bash` 遇到 `set -u` 的結果。請用更新後的 `start_all.sh`（已拿掉 nounset）。若自己寫啟動腳本，source ROS 前不要開 `set -u`。
+
 ---
 
 ## 相關文件

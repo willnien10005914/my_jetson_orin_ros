@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stop the muse ROS stack and release camera, GPU, port 8090, and Pinggy.
 # Does not stop humanlike services.
-set -u
+# Avoid nounset: the fallback below sources ROS 2 setup.bash.
+set -o pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 stop_pat() {
