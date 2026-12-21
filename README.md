@@ -9,15 +9,15 @@
 
 ## 畫面截圖
 
-以下為 2026-12-21 在實機 Jetson Orin 擷取的 Web RViz。
+以下為 2026-12-21 在實機 Jetson Orin 擷取。當時相機已上下倒轉，Web 上開啟 **DETR · CUDA**。
 
-### 主畫面（系統狀態、YOLO、相機調參、VLM 上色對照）
+### 主畫面（系統狀態、DETR 開啟、相機調參、上色對照）
 
-![Web RViz 主畫面](docs/screenshots/web-rviz-main.png)
+![Web RViz 主畫面，DETR 開啟](docs/screenshots/web-rviz-main.png)
 
-### 全頁（含 AI 上色、即時影像、Agent 對話）
+### 全頁（含 DETR 框線、AI 上色、即時影像、Agent 對話）
 
-![Web RViz 全頁](docs/screenshots/web-rviz-full.png)
+![Web RViz 全頁，DETR 偵測框](docs/screenshots/web-rviz-full.png)
 
 ### 相機 `/image_raw`
 
